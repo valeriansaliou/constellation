@@ -4,18 +4,21 @@
 // Copyright: 2018, Valerian Saliou <valerian@valeriansaliou.name>
 // License: Mozilla Public License v2.0 (MPL v2.0)
 
-use hickory_proto::op::header::Header;
-use hickory_proto::op::{LowerQuery, MessageType, OpCode, ResponseCode};
-use hickory_proto::rr::{LowerName, Name, Record, RecordType as HickoryRecordType};
-use hickory_server::authority::{
-    AuthLookup, Authority, LookupOptions, MessageRequest, MessageResponseBuilder,
+use hickory_proto::op::{
+    Header, HeaderCounts, LowerQuery, MessageType, Metadata, OpCode, ResponseCode,
 };
+use hickory_proto::rr::{LowerName, Name, Record, RecordType as HickoryRecordType};
+use hickory_server::net::runtime::Time;
+use hickory_server::net::NetError;
 use hickory_server::server::{Request, RequestHandler, ResponseHandler, ResponseInfo};
-use hickory_server::store::in_memory::InMemoryAuthority;
+use hickory_server::store::in_memory::InMemoryZoneHandler;
+use hickory_server::zone_handler::{
+    AuthLookup, LookupControlFlow, LookupError, LookupOptions, MessageRequest,
+    MessageResponseBuilder, ZoneHandler,
+};
 use rand::seq::SliceRandom;
 use rand::thread_rng;
 use std::collections::HashMap;
-use std::io::Error;
 use std::net::IpAddr;
 
 use super::code::CodeName;
@@ -30,8 +33,8 @@ use crate::store::store::{StoreAccessOrigin, StoreError, StoreRecord};
 use crate::APP_CONF;
 use crate::APP_STORE;
 
-pub type DNSAuthority = InMemoryAuthority;
-type DNSResponse = Result<ResponseInfo, Error>;
+pub type DNSAuthority = InMemoryZoneHandler;
+type DNSResponse = Result<ResponseInfo, NetError>;
 
 pub struct DNSHandler {
     authorities: HashMap<LowerName, DNSAuthority>,
@@ -39,7 +42,7 @@ pub struct DNSHandler {
 
 #[async_trait::async_trait]
 impl RequestHandler for DNSHandler {
-    async fn handle_request<R: ResponseHandler>(
+    async fn handle_request<R: ResponseHandler, T: Time>(
         &self,
         request: &Request,
         responder: R,
@@ -53,10 +56,7 @@ impl RequestHandler for DNSHandler {
             Err(error) => {
                 error!("error handling dns request: {}", error);
 
-                let mut header = Header::new();
-
-                header.set_response_code(ResponseCode::ServFail);
-                header.into()
+                Self::response_header(ResponseCode::ServFail)
             }
         }
     }
@@ -80,10 +80,10 @@ impl DNSHandler {
     ) -> DNSResponse {
         trace!("request: {:?} from: {}", request, request.src().ip());
 
-        match request.message_type() {
-            MessageType::Query => match request.op_code() {
+        match request.metadata.message_type {
+            MessageType::Query => match request.metadata.op_code {
                 OpCode::Query => {
-                    info!("lookup request with identifier: {}", request.id());
+                    info!("lookup request with identifier: {}", request.metadata.id);
 
                     self.lookup(responder, request).await
                 }
@@ -96,7 +96,7 @@ impl DNSHandler {
             MessageType::Response => {
                 warn!(
                     "got a response as a request from identifier: {}",
-                    request.id()
+                    request.metadata.id
                 );
 
                 self.abort(ResponseCode::NotImp)
@@ -105,22 +105,23 @@ impl DNSHandler {
     }
 
     async fn lookup<R: ResponseHandler>(&self, responder: R, request: &Request) -> DNSResponse {
-        // Generate response header
-        let mut header: Header = Header::new();
-
-        header.set_id(request.id());
-        header.set_op_code(OpCode::Query);
-        header.set_message_type(MessageType::Response);
+        // Generate response metadata
+        let metadata = Metadata::new(request.metadata.id, MessageType::Response, OpCode::Query);
 
         // #1. Acquire base authority (ie. zone) for request
         // Notice: if zone cannot be found, then reject straight away.
-        // Notice: since we checked the status of the unwrapped query variable, this is panic-safe.
-        let query = request.query();
+        // Notice: a well-formed DNS query always carries exactly one question; if none is \
+        //   present, there is nothing to look up.
+        let query = match request.queries.queries().first() {
+            Some(query) => query,
+            None => return self.abort(ResponseCode::FormErr),
+        };
+
         let authority_lookup = self.find_authority_recurse(query.name());
 
         if authority_lookup.is_none() == true {
             return self
-                .lookup_no_authority(responder, request, header, query)
+                .lookup_no_authority(responder, request, metadata, query)
                 .await;
         }
 
@@ -128,21 +129,33 @@ impl DNSHandler {
         let authority = authority_lookup.unwrap();
         let zone_name = ZoneName::from_hickory(&authority.origin());
 
-        let soa_records = authority.soa().await.unwrap_or(AuthLookup::Empty);
+        // Acquire zone SOA records (served in the authority section of negative responses)
+        let soa_records = Self::extract_lookup_records(
+            authority
+                .lookup(
+                    authority.origin(),
+                    HickoryRecordType::SOA,
+                    None,
+                    LookupOptions::default(),
+                )
+                .await,
+        );
         let soa_records_vec = soa_records.iter().collect();
 
         info!(
             "request: {} found authority: {}",
-            request.id(),
+            request.metadata.id,
             authority.origin()
         );
 
         // #3. Attempt to resolve from local store
         // Notice: this is used to serve local SOA and NS records.
-        let records_local = authority
-            .search(request.request_info(), LookupOptions::default())
-            .await
-            .unwrap_or(AuthLookup::Empty);
+        // Notice: 'local_name_exists' captures the case where the queried name exists in the \
+        //   local zone but holds no record of the requested type (ie. NODATA), which must be \
+        //   answered with NOERROR rather than NXDOMAIN.
+        let (records_local, local_name_exists) = Self::search_lookup_records(
+            authority.search(request, LookupOptions::default()).await.0,
+        );
 
         if !records_local.is_empty() {
             let records_local_vec = records_local.iter().collect();
@@ -151,7 +164,7 @@ impl DNSHandler {
                 .lookup_local(
                     responder,
                     request,
-                    header,
+                    metadata,
                     query,
                     zone_name,
                     soa_records_vec,
@@ -171,7 +184,7 @@ impl DNSHandler {
                     self.lookup_remote_some(
                         responder,
                         request,
-                        header,
+                        metadata,
                         query,
                         zone_name,
                         soa_records_vec,
@@ -182,11 +195,11 @@ impl DNSHandler {
                     self.lookup_remote_none(
                         responder,
                         request,
-                        header,
+                        metadata,
                         query,
                         zone_name,
                         soa_records_vec,
-                        records_local,
+                        local_name_exists,
                     )
                     .await
                 }
@@ -195,7 +208,7 @@ impl DNSHandler {
                 self.lookup_remote_fail(
                     responder,
                     request,
-                    header,
+                    metadata,
                     query,
                     zone_name,
                     soa_records_vec,
@@ -210,37 +223,36 @@ impl DNSHandler {
         &self,
         responder: R,
         request: &MessageRequest,
-        mut header: Header,
+        mut metadata: Metadata,
         query: &LowerQuery,
     ) -> DNSResponse {
         debug!(
             "domain authority not found for query: {:?} on request: {}",
-            query,
-            request.id()
+            query, request.metadata.id
         );
 
-        header.set_response_code(ResponseCode::Refused);
+        metadata.response_code = ResponseCode::Refused;
 
         // Authority not found response dispatch
-        Self::dispatch_response(responder, request, header, None, None).await
+        Self::dispatch_response(responder, request, metadata, None, None).await
     }
 
     async fn lookup_local<'a, R: ResponseHandler>(
         &self,
         responder: R,
         request: &MessageRequest,
-        header: Header,
+        metadata: Metadata,
         query: &LowerQuery,
         zone_name: Option<ZoneName>,
         soa_records: Vec<&'a Record>,
         local_records: Vec<&'a Record>,
-    ) -> Result<ResponseInfo, Error> {
+    ) -> DNSResponse {
         debug!("found records for query from local store: {:?}", query);
 
         Self::serve_response_records(
             responder,
             request,
-            header,
+            metadata,
             &zone_name,
             local_records,
             soa_records,
@@ -252,12 +264,12 @@ impl DNSHandler {
         &self,
         responder: R,
         request: &MessageRequest,
-        header: Header,
+        metadata: Metadata,
         query: &LowerQuery,
         zone_name: Option<ZoneName>,
         soa_records: Vec<&'a Record>,
         records_remote: Vec<Record>,
-    ) -> Result<ResponseInfo, Error> {
+    ) -> DNSResponse {
         debug!(
             "found {} records for query from remote store: {:?}",
             records_remote.len(),
@@ -271,7 +283,7 @@ impl DNSHandler {
         Self::serve_response_records(
             responder,
             request,
-            header,
+            metadata,
             &zone_name,
             records_remote_vec,
             soa_records,
@@ -283,71 +295,77 @@ impl DNSHandler {
         &self,
         responder: R,
         request: &MessageRequest,
-        mut header: Header,
+        mut metadata: Metadata,
         query: &LowerQuery,
         zone_name: Option<ZoneName>,
         soa_records: Vec<&'a Record>,
-        records_local: AuthLookup,
-    ) -> Result<ResponseInfo, Error> {
+        name_exists: bool,
+    ) -> DNSResponse {
         // Serve error code
         debug!("did not find records for query: {:?}", query);
 
-        let response_error = match records_local {
-            AuthLookup::Empty => {
-                debug!("domain not found for query: {:?}", query);
+        // Notice: if the queried name exists in the local zone (but without a record of the \
+        //   requested type), the response must be NOERROR (NODATA); otherwise it is NXDOMAIN.
+        let response_error = if name_exists == true {
+            debug!("domain found for query: {:?}", query);
 
-                ResponseCode::NXDomain
-            }
-            AuthLookup::SOA { .. } => {
-                debug!("domain found for query: {:?}", query);
+            ResponseCode::NoError
+        } else {
+            debug!("domain not found for query: {:?}", query);
 
-                ResponseCode::NoError
-            }
-            AuthLookup::Records { .. } | AuthLookup::AXFR { .. } => {
-                // This code path is unexpected and should never be reached
-                panic!("error, should return noerror")
-            }
+            ResponseCode::NXDomain
         };
 
-        Self::stamp_header(request, &mut header, response_error, &zone_name);
+        Self::stamp_header(request, &mut metadata, response_error, &zone_name);
 
         // Dispatch empty records response
-        Self::dispatch_response(responder, request, header, None, Some(soa_records)).await
+        Self::dispatch_response(responder, request, metadata, None, Some(soa_records)).await
     }
 
     async fn lookup_remote_fail<'a, R: ResponseHandler>(
         &self,
         responder: R,
         request: &MessageRequest,
-        mut header: Header,
+        mut metadata: Metadata,
         query: &LowerQuery,
         zone_name: Option<ZoneName>,
         soa_records: Vec<&'a Record>,
         code: ResponseCode,
-    ) -> Result<ResponseInfo, Error> {
+    ) -> DNSResponse {
         debug!("query refused for: {:?} because: {}", query, code);
 
-        Self::stamp_header(request, &mut header, code, &zone_name);
+        Self::stamp_header(request, &mut metadata, code, &zone_name);
 
         // Dispatch error response
-        Self::dispatch_response(responder, request, header, None, Some(soa_records)).await
+        Self::dispatch_response(responder, request, metadata, None, Some(soa_records)).await
     }
 
     fn abort(&self, code: ResponseCode) -> DNSResponse {
-        let mut header = Header::new();
+        Ok(Self::response_header(code))
+    }
 
-        header.set_response_code(code);
+    fn response_header(code: ResponseCode) -> ResponseInfo {
+        // Build a bare response header stamped with the given response code.
+        // Notice: faithful to the previous 'Header::new()' defaults (identifier 0, query message \
+        //   type and op code), only the response code is set.
+        let mut metadata = Metadata::new(0, MessageType::Query, OpCode::Query);
 
-        Ok(header.into())
+        metadata.response_code = code;
+
+        Header {
+            metadata,
+            counts: HeaderCounts::default(),
+        }
+        .into()
     }
 
     async fn dispatch_response<'a, R: ResponseHandler>(
         mut responder: R,
         request: &MessageRequest,
-        header: Header,
+        metadata: Metadata,
         records: Option<Vec<&'a Record>>,
         soa_records: Option<Vec<&Record>>,
-    ) -> Result<ResponseInfo, Error> {
+    ) -> DNSResponse {
         let mut records = records.unwrap_or(vec![]);
         let has_records = !records.is_empty();
 
@@ -369,7 +387,7 @@ impl DNSHandler {
 
         // Dispatch final response message
         let response_message = MessageResponseBuilder::from_message_request(request).build(
-            header,
+            metadata,
             records,
             &[],
             soa_records.unwrap_or(vec![]),
@@ -383,7 +401,7 @@ impl DNSHandler {
 
     fn stamp_header<'a, 'b>(
         request: &MessageRequest,
-        header: &mut Header,
+        metadata: &mut Metadata,
         code: ResponseCode,
         zone_name: &Option<ZoneName>,
     ) {
@@ -395,28 +413,60 @@ impl DNSHandler {
         }
 
         // Stamp with response code
-        header.set_response_code(code);
+        metadata.response_code = code;
 
         // Stamp response with 'AA' flag (we are authoritative on served zone)
-        header.set_authoritative(true);
+        metadata.authoritative = true;
 
         // Stamp response with 'RD' flag? (if requested by client)
-        if request.recursion_desired() == true {
-            header.set_recursion_desired(true);
+        if request.metadata.recursion_desired == true {
+            metadata.recursion_desired = true;
         }
     }
 
     async fn serve_response_records<'a, 'b, R: ResponseHandler>(
         responder: R,
         request: &MessageRequest,
-        mut header: Header,
+        mut metadata: Metadata,
         zone_name: &Option<ZoneName>,
         records: Vec<&'a Record>,
         soa_records: Vec<&'a Record>,
     ) -> DNSResponse {
-        Self::stamp_header(request, &mut header, ResponseCode::NoError, zone_name);
+        Self::stamp_header(request, &mut metadata, ResponseCode::NoError, zone_name);
 
-        Self::dispatch_response(responder, request, header, Some(records), Some(soa_records)).await
+        Self::dispatch_response(
+            responder,
+            request,
+            metadata,
+            Some(records),
+            Some(soa_records),
+        )
+        .await
+    }
+
+    fn extract_lookup_records(flow: LookupControlFlow<AuthLookup>) -> AuthLookup {
+        // Extract the records from a zone handler lookup control flow, discarding any lookup \
+        //   error (treated as an absence of records, as the previous '.unwrap_or(empty)' did).
+        match flow {
+            LookupControlFlow::Continue(Ok(records)) | LookupControlFlow::Break(Ok(records)) => {
+                records
+            }
+            _ => AuthLookup::Empty,
+        }
+    }
+
+    fn search_lookup_records(flow: LookupControlFlow<AuthLookup>) -> (AuthLookup, bool) {
+        // Extract the records from a zone handler search control flow, along with whether the \
+        //   queried name exists in the zone (NODATA), which the zone handler now signals through \
+        //   a 'NameExists' lookup error rather than a dedicated SOA lookup variant.
+        match flow {
+            LookupControlFlow::Continue(Ok(records)) | LookupControlFlow::Break(Ok(records)) => {
+                (records, false)
+            }
+            LookupControlFlow::Continue(Err(LookupError::NameExists))
+            | LookupControlFlow::Break(Err(LookupError::NameExists)) => (AuthLookup::Empty, true),
+            _ => (AuthLookup::Empty, false),
+        }
     }
 
     fn find_authority_recurse(&self, name: &LowerName) -> Option<&DNSAuthority> {
@@ -621,14 +671,17 @@ impl DNSHandler {
 
     fn parse_from_records(
         query_name_client: &LowerName,
-        query_type: &HickoryRecordType,
+        // Notice: no longer used since the record type is now stamped automatically from the \
+        //   record data by 'Record::from_rdata' (previously it was also set explicitly from the \
+        //   query type).
+        _query_type: &HickoryRecordType,
         record_type: &RecordType,
         source: IpAddr,
         zone_name: &ZoneName,
         record: &StoreRecord,
         records: &mut Vec<Record>,
     ) {
-        if let Ok(type_data) = record.kind.to_hickory() {
+        if record.kind.to_hickory().is_ok() {
             // Check if should resolve IP to country?
             let ip_country =
                 if record.blackhole.is_some() == true || record.regions.is_some() == true {
@@ -809,11 +862,10 @@ impl DNSHandler {
                 }
 
                 // Build final values
-                let (final_kind, final_type, mut final_values);
+                let (final_kind, mut final_values);
 
                 if let Some(ref flat_values_list) = flat_values {
                     final_kind = record_type;
-                    final_type = *query_type;
                     final_values = Vec::new();
 
                     for flat_value in flat_values_list.iter() {
@@ -821,20 +873,20 @@ impl DNSHandler {
                     }
                 } else {
                     final_kind = &record.kind;
-                    final_type = type_data;
                     final_values = prepared_values;
                 }
 
                 // Append final prepared values to response
+                // Notice: 'Record::from_rdata' already stamps the record type from the record \
+                //   data (which is built for 'final_kind'), so no explicit type stamping is \
+                //   needed anymore.
                 for value in final_values {
                     if let Ok(value_data) = value.to_hickory(final_kind) {
-                        let mut record = Record::from_rdata(
+                        let record = Record::from_rdata(
                             Name::from(query_name_client.to_owned()),
                             record_ttl,
                             value_data,
                         );
-
-                        record.set_record_type(final_type);
 
                         records.push(record);
                     } else {

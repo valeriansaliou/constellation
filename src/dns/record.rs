@@ -6,7 +6,6 @@
 
 use hickory_proto::rr::rdata::{self as HickoryRData};
 use hickory_proto::rr::{LowerName as HickoryLowerName, RData, RecordType as HickoryRecordType};
-use hickory_proto::serialize::txt::RDataParser;
 use regex::Regex;
 use serde::de::{Error as DeserializeError, Unexpected, Visitor};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -134,7 +133,7 @@ impl RecordValue {
             | RecordType::MX
             | RecordType::CAA
             | RecordType::PTR => {
-                RDataParser::try_from_str(hickory_record_type, self.to_str()).or(Err(()))
+                RData::try_from_str(hickory_record_type, self.to_str()).or(Err(()))
             }
             RecordType::TXT => {
                 // Split TXT records to parts of 255 characters (enforced by specs)

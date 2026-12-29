@@ -30,12 +30,12 @@ async-trait = "0.1"
 bb8-redis = "0.15"
 actix-web = { version = "4.8", default-features = false, features = ["macros"] }
 actix-web-httpauth = "0.8"
-hickory-server = { version = "0.24", default-features = false }
-hickory-proto = { version = "0.24", default-features = false, features = [
-    "text-parsing",
+hickory-server = { version = "0.26", default-features = false }
+hickory-proto = { version = "0.26", default-features = false, features = [
+    "std",
 ] }
-hickory-resolver = { version = "0.24", default-features = false, features = [
-    "tokio-runtime",
+hickory-resolver = { version = "0.26", default-features = false, features = [
+    "tokio",
 ] }
 tokio = "1.38"
 rand = "0.8"

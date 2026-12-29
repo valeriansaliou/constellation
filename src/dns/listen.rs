@@ -5,10 +5,10 @@
 // License: Mozilla Public License v2.0 (MPL v2.0)
 
 use hickory_proto::rr::rdata as HickoryRData;
-use hickory_proto::rr::record_data::RData;
+use hickory_proto::rr::RData;
 use hickory_proto::rr::{LowerName, Name, Record, RecordSet, RecordType, RrKey};
-use hickory_server::authority::ZoneType;
-use hickory_server::server::ServerFuture;
+use hickory_server::server::Server;
+use hickory_server::zone_handler::{AxfrPolicy, ZoneType};
 use std::collections::BTreeMap;
 use std::time::Duration;
 use tokio::net::{TcpListener, UdpSocket};
@@ -50,7 +50,7 @@ impl DNSListen {
         }
 
         // Run the DNS server
-        let mut server = ServerFuture::new(handler);
+        let mut server = Server::new(handler);
 
         // Register sockets & listeners
         for inet in &APP_CONF.dns.inets {
@@ -65,7 +65,14 @@ impl DNSListen {
             server.register_socket(udp_socket);
 
             info!("will listen for tcp on {:?}", tcp_listener);
-            server.register_listener(tcp_listener, Duration::from_secs(APP_CONF.dns.tcp_timeout));
+
+            // Notice: the last argument is the per-connection outgoing response buffer size; '32' \
+            //   matches hickory's former internal default (DEFAULT_STREAM_BUFFER_SIZE).
+            server.register_listener(
+                tcp_listener,
+                Duration::from_secs(APP_CONF.dns.tcp_timeout),
+                32,
+            );
         }
 
         // Listen for connections
@@ -101,7 +108,7 @@ impl DNSListen {
             );
 
             // Insert base NS records
-            let mut ns_records = RecordSet::new(&name, RecordType::NS, SERIAL_DEFAULT);
+            let mut ns_records = RecordSet::new(name.clone(), RecordType::NS, SERIAL_DEFAULT);
 
             for nameserver in &APP_CONF.dns.nameservers {
                 ns_records.insert(
@@ -124,7 +131,8 @@ impl DNSListen {
 
             // Build authority instance
             let authority =
-                DNSAuthority::new(name.clone(), records, ZoneType::Primary, false).or(Err(()))?;
+                DNSAuthority::new(name.clone(), records, ZoneType::Primary, AxfrPolicy::Deny)
+                    .or(Err(()))?;
 
             Ok((name, authority))
         } else {

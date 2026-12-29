@@ -4,16 +4,18 @@
 // Copyright: 2020, Valerian Saliou <valerian@valeriansaliou.name>
 // License: Mozilla Public License v2.0 (MPL v2.0)
 
-use hickory_proto::rr::RecordType as HickoryRecordType;
-use hickory_resolver::config::{NameServerConfig, Protocol, ResolverConfig, ResolverOpts};
-use hickory_resolver::error::ResolveError;
-use hickory_resolver::Resolver;
+use hickory_proto::rr::{RData, RecordType as HickoryRecordType};
+use hickory_resolver::config::{NameServerConfig, ResolveHosts, ResolverConfig, ResolverOpts};
+use hickory_resolver::net::runtime::TokioRuntimeProvider;
+use hickory_resolver::net::NetError;
+use hickory_resolver::TokioResolver;
 use std::collections::HashMap;
 use std::net::ToSocketAddrs;
 use std::ops::Deref;
 use std::sync::RwLock;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
+use tokio::runtime::Runtime;
 
 use super::record::{RecordType, RecordValue, RecordValues};
 use crate::APP_CONF;
@@ -28,7 +30,8 @@ struct DNSFlattenBuilder;
 
 pub struct DNSFlatten {
     registry: RwLock<HashMap<DNSFlattenRegistryKey, DNSFlattenEntry>>,
-    resolver: Resolver,
+    resolver: TokioResolver,
+    runtime: Runtime,
 }
 
 pub struct DNSFlattenBootstrapBuilder;
@@ -54,15 +57,25 @@ struct DNSFlattenEntry {
 
 impl DNSFlattenBuilder {
     fn new() -> DNSFlatten {
+        // Build a dedicated Tokio runtime to drive the (now async-only) resolver from the \
+        //   synchronous bootstrap and maintain worker threads. A multi-threaded runtime is used \
+        //   as 'block_on' may be called concurrently from those two threads.
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .expect("cannot build dns flatten runtime");
+
         DNSFlatten {
             registry: RwLock::new(HashMap::new()),
-            resolver: Self::build_resolver(),
+            resolver: Self::build_resolver(&runtime),
+            runtime: runtime,
         }
     }
 
-    fn build_resolver() -> Resolver {
-        // Make resolver configuration
-        let mut resolver_config = ResolverConfig::new();
+    fn build_resolver(runtime: &Runtime) -> TokioResolver {
+        // Make list of name servers
+        let mut name_servers = Vec::new();
 
         for resolver in &APP_CONF.dns.flatten.resolvers {
             let socket_address_string;
@@ -84,16 +97,15 @@ impl DNSFlattenBuilder {
                 .expect("invalid dns resolver address");
 
             // Append listed name servers to list of resolvers
+            // Notice: 'NameServerConfig::udp' uses the default DNS port (53) and trusts negative \
+            //   responses, matching the previous explicit UDP configuration.
             for socket_address in socket_addresses {
-                resolver_config.add_name_server(NameServerConfig {
-                    socket_addr: socket_address,
-                    bind_addr: None,
-                    protocol: Protocol::Udp,
-                    tls_dns_name: None,
-                    trust_negative_responses: true,
-                });
+                name_servers.push(NameServerConfig::udp(socket_address.ip()));
             }
         }
+
+        // Make resolver configuration
+        let resolver_config = ResolverConfig::from_name_servers(name_servers);
 
         // Make resolver options
         let mut resolver_options = ResolverOpts::default();
@@ -101,10 +113,20 @@ impl DNSFlattenBuilder {
         resolver_options.timeout = RESOLVER_TIMEOUT;
         resolver_options.attempts = RESOLVER_ATTEMPTS;
         resolver_options.cache_size = 0;
-        resolver_options.use_hosts_file = false;
+        resolver_options.use_hosts_file = ResolveHosts::Never;
 
         // Build resolver instance
-        Resolver::new(resolver_config, resolver_options)
+        // Notice: built from within the runtime context, as the resolver captures the current \
+        //   Tokio handle to spawn its background query tasks.
+        runtime
+            .block_on(async {
+                TokioResolver::builder_with_config(
+                    resolver_config,
+                    TokioRuntimeProvider::default(),
+                )
+                .with_options(resolver_options)
+                .build()
+            })
             .expect("cannot acquire dns flatten resolver")
     }
 }
@@ -196,47 +218,85 @@ impl DNSFlatten {
         let name = registry_key.0.to_str();
 
         // Convert each value type into its string representation
-        let values: Result<Vec<String>, ResolveError> = match registry_key.1 {
+        // Notice: the resolver is now asynchronous-only, so each lookup is driven to completion \
+        //   on the dedicated Tokio runtime. Lookups return a generic `Lookup`, whose answer \
+        //   records are filtered down to the record type expected for each query (as the typed \
+        //   lookups used to do implicitly), preserving the previous behavior.
+        let values: Result<Vec<String>, NetError> = match registry_key.1 {
             RecordType::A => self
-                .resolver
-                .ipv4_lookup(name)
-                .map(|values| values.iter().map(|value| value.to_string()).collect()),
+                .runtime
+                .block_on(async { self.resolver.ipv4_lookup(name).await })
+                .map(|values| {
+                    values
+                        .answers()
+                        .iter()
+                        .filter_map(|record| match &record.data {
+                            RData::A(value) => Some(value.to_string()),
+                            _ => None,
+                        })
+                        .collect()
+                }),
             RecordType::AAAA => self
-                .resolver
-                .ipv6_lookup(name)
-                .map(|values| values.iter().map(|value| value.to_string()).collect()),
+                .runtime
+                .block_on(async { self.resolver.ipv6_lookup(name).await })
+                .map(|values| {
+                    values
+                        .answers()
+                        .iter()
+                        .filter_map(|record| match &record.data {
+                            RData::AAAA(value) => Some(value.to_string()),
+                            _ => None,
+                        })
+                        .collect()
+                }),
             RecordType::MX => {
                 // Format as `{priority} {exchange}`, eg. `10 inbound.crisp.email`
-                self.resolver.mx_lookup(name).map(|values| {
-                    values
-                        .iter()
-                        .map(|value| format!("{} {}", value.preference(), value.exchange()))
-                        .collect()
-                })
+                self.runtime
+                    .block_on(async { self.resolver.mx_lookup(name).await })
+                    .map(|values| {
+                        values
+                            .answers()
+                            .iter()
+                            .filter_map(|record| match &record.data {
+                                RData::MX(value) => {
+                                    Some(format!("{} {}", value.preference, value.exchange))
+                                }
+                                _ => None,
+                            })
+                            .collect()
+                    })
             }
             RecordType::TXT => {
                 // Assemble all TXT data segments
-                self.resolver.txt_lookup(name).map(|values| {
-                    values
-                        .iter()
-                        .map(|value_chunks| {
-                            value_chunks
-                                .txt_data()
-                                .iter()
-                                .map(|value_chunk| std::str::from_utf8(value_chunk).unwrap_or(""))
-                                .collect()
-                        })
-                        .collect()
-                })
+                self.runtime
+                    .block_on(async { self.resolver.txt_lookup(name).await })
+                    .map(|values| {
+                        values
+                            .answers()
+                            .iter()
+                            .filter_map(|record| match &record.data {
+                                RData::TXT(value_chunks) => Some(
+                                    value_chunks
+                                        .txt_data
+                                        .iter()
+                                        .map(|value_chunk| {
+                                            std::str::from_utf8(value_chunk).unwrap_or("")
+                                        })
+                                        .collect(),
+                                ),
+                                _ => None,
+                            })
+                            .collect()
+                    })
             }
             RecordType::CAA => self
-                .resolver
-                .lookup(name, HickoryRecordType::CAA)
+                .runtime
+                .block_on(async { self.resolver.lookup(name, HickoryRecordType::CAA).await })
                 .map(|values| {
                     values
-                        .record_iter()
-                        .filter_map(|record| record.data())
-                        .map(|data| data.to_string())
+                        .answers()
+                        .iter()
+                        .map(|record| record.data.to_string())
                         .collect()
                 }),
             RecordType::PTR | RecordType::CNAME => {

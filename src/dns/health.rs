@@ -4,15 +4,17 @@
 // Copyright: 2019, Valerian Saliou <valerian@valeriansaliou.name>
 // License: Mozilla Public License v2.0 (MPL v2.0)
 
+use http_req::chunked::ChunkReader;
 use http_req::error::Error;
-use http_req::request::{Method, Request, RequestBuilder};
+use http_req::request::{Method, RedirectPolicy, Request, RequestMessage};
 use http_req::response::{Headers, Response, StatusCode};
+use http_req::stream::read_head;
 use http_req::tls;
 use http_req::uri::Uri;
 use serde_json;
 use std::collections::HashSet;
 use std::convert::TryFrom;
-use std::io;
+use std::io::{self, BufReader, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::RwLock;
 use std::thread;
@@ -227,7 +229,7 @@ impl DNSHealthHTTP {
             let target_port = request_url.port().unwrap();
 
             // Generate request
-            let mut request = &mut RequestBuilder::new(&request_url);
+            let mut request = &mut RequestMessage::new(&request_url);
 
             // Apply request method
             if domain.method == ConfigDNSHealthHTTPMethod::Head {
@@ -329,7 +331,7 @@ impl DNSHealthHTTP {
     }
 
     fn dispatch_request(
-        request: &mut RequestBuilder,
+        request: &RequestMessage,
         domain: &ConfigDNSHealthHTTP,
         request_url: &Uri,
         request_virtual_host: &str,
@@ -354,10 +356,50 @@ impl DNSHealthHTTP {
             //   certificate validation is done.
             let mut stream_secure = tls::Config::default().connect(request_virtual_host, stream)?;
 
-            request.send(&mut stream_secure, response_body)
+            Self::exchange_request(request, domain, &mut stream_secure, response_body)
         } else {
-            request.send(&mut stream, response_body)
+            Self::exchange_request(request, domain, &mut stream, response_body)
         }
+    }
+
+    fn exchange_request<S: Read + Write>(
+        request: &RequestMessage,
+        domain: &ConfigDNSHealthHTTP,
+        stream: &mut S,
+        response_body: &mut Vec<u8>,
+    ) -> Result<Response, Error> {
+        // Send request
+        stream.write_all(&request.parse())?;
+        stream.flush()?;
+
+        // Read response head
+        let mut reader = BufReader::new(stream);
+        let head = read_head(&mut reader);
+
+        // Notice: read errors are not reported when reading head, therefore ensure that it is \
+        //   complete (ie. it ends with a blank line).
+        if !head.ends_with(b"\r\n\r\n") {
+            return Err(io::Error::from(io::ErrorKind::UnexpectedEof).into());
+        }
+
+        let response = Response::from_head(&head)?;
+
+        // Read response body (if any is expected)
+        if domain.method != ConfigDNSHealthHTTPMethod::Head {
+            if response.is_chunked() {
+                ChunkReader::from(reader).read_to_end(response_body)?;
+            } else if let Some(length) = response.content_len() {
+                let read_length = reader.take(length as u64).read_to_end(response_body)?;
+
+                if read_length != length {
+                    return Err(io::Error::from(io::ErrorKind::UnexpectedEof).into());
+                }
+            } else {
+                reader.read_to_end(response_body)?;
+            }
+        }
+
+        Ok(response)
     }
 
     fn connect_stream_timeout(host: &str, port: u16, timeout: Duration) -> io::Result<TcpStream> {
@@ -609,8 +651,8 @@ impl DNSHealthNotify {
                     .method(Method::POST)
                     .header("User-Agent", HEALTH_CHECK_NOTIFY_USERAGENT)
                     .header("Content-Type", "application/json")
-                    .header("Content-Length", &payload_json.len())
                     .body(&payload_json)
+                    .redirect_policy(RedirectPolicy::Limit(0))
                     .send(&mut response_sink);
 
             match response {

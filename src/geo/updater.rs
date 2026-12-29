@@ -6,9 +6,12 @@
 
 use flate2::read::GzDecoder;
 use http_req::error as HTTPError;
-use http_req::request as HTTPRequest;
+use http_req::request::{RedirectPolicy, Request as HTTPRequest};
+use http_req::response::Response as HTTPResponse;
+use http_req::uri::Uri;
+use std::convert::TryFrom;
 use std::fs::File;
-use std::io::{Seek, SeekFrom};
+use std::io::{self, Seek, SeekFrom};
 use std::thread;
 use std::time::Duration;
 use tar::{Archive, Entries};
@@ -94,12 +97,34 @@ impl GeoUpdater {
         return false;
     }
 
+    fn download_archive(url: &str, file: &mut File) -> Result<HTTPResponse, HTTPError::Error> {
+        let uri = Uri::try_from(url)?;
+
+        // Notice: redirects are handled by the caller, therefore do not follow them there.
+        let response = HTTPRequest::new(&uri)
+            .redirect_policy(RedirectPolicy::Limit(0))
+            .send(file)?;
+
+        // Ensure that the archive was fully downloaded
+        // Notice: the HTTP client does not report errors that occur while reading the body, \
+        //   and unpacking a truncated archive would corrupt the current geo database.
+        if response.status_code().is_success() && !response.is_chunked() {
+            if let Some(expected_size) = response.content_len() {
+                if file.metadata()?.len() != expected_size as u64 {
+                    return Err(io::Error::from(io::ErrorKind::UnexpectedEof).into());
+                }
+            }
+        }
+
+        Ok(response)
+    }
+
     fn update_database(update_url: &str, redirected: bool) -> Result<(), Option<HTTPError::Error>> {
         debug!("acquiring updated geo database");
 
         match tempfile() {
             Ok(mut tmp_file) => {
-                match HTTPRequest::get(update_url, &mut tmp_file) {
+                match Self::download_archive(update_url, &mut tmp_file) {
                     Ok(response) => {
                         let status = response.status_code();
 

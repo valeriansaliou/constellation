@@ -384,7 +384,7 @@ impl Store {
         cache_accessed_at: Option<SystemTime>,
     ) -> Result<StoreRecord, StoreError> {
         get_cache_store_client!(&self.pools, StoreError::Disconnected, client {
-            match client.hget::<_, _, StoreGetType>(
+            match client.hmget::<_, _, StoreGetType>(
                 store_key,
 
                 (
@@ -493,7 +493,7 @@ impl Store {
                     // Notice: do not store an empty cache if error is not a type error (meaning: \
                     //   no such value exist; this avoids storing a blank cache entry for I/O \
                     //   and network timeout errors, which would corrupt the cache)
-                    if err.kind() == ErrorKind::TypeError {
+                    if err.kind() == ErrorKind::Parse {
                         STORE_CACHE.push(store_key, None, cache_accessed_at);
                     }
 

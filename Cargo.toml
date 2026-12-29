@@ -18,18 +18,18 @@ doc = false
 
 [dependencies]
 log = { version = "0.4", features = ["std"] }
-toml = "0.8"
-clap = { version = "4.5", features = ["std", "cargo"] }
-lazy_static = "1.4"
+toml = "1.2"
+clap = { version = "4.6", features = ["std", "cargo"] }
+lazy_static = "1.5"
 serde = "1.0"
 serde_derive = "1.0"
 serde_json = "1.0"
 url_serde = { version = "0.2", default-features = false }
-regex = "1.10"
+regex = "1.13"
 async-trait = "0.1"
-bb8-redis = "0.15"
-actix-web = { version = "4.8", default-features = false, features = ["macros"] }
-actix-web-httpauth = "0.8"
+bb8-redis = "0.26"
+actix-web = { version = "4.25", default-features = false, features = ["macros"] }
+actix-web-httpauth = "0.9"
 hickory-server = { version = "0.26", default-features = false }
 hickory-proto = { version = "0.26", default-features = false, features = [
     "std",
@@ -37,15 +37,15 @@ hickory-proto = { version = "0.26", default-features = false, features = [
 hickory-resolver = { version = "0.26", default-features = false, features = [
     "tokio",
 ] }
-tokio = "1.38"
-rand = "0.8"
+tokio = "1.55"
+rand = "0.10"
 farmhash = "1.1"
-http_req = { version = "0.10", features = [
+http_req = { version = "0.14", features = [
     "rust-tls",
 ], default-features = false }
-maxminddb = "0.24"
-tempfile = "3.1"
-flate2 = "1.0"
+maxminddb = "0.35"
+tempfile = "3.27"
+flate2 = "1.2"
 tar = "0.4"
 
 [profile.dev]

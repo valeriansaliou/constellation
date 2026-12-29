@@ -16,8 +16,8 @@ use hickory_server::zone_handler::{
     AuthLookup, LookupControlFlow, LookupError, LookupOptions, MessageRequest,
     MessageResponseBuilder, ZoneHandler,
 };
+use rand::rng;
 use rand::seq::SliceRandom;
-use rand::thread_rng;
 use std::collections::HashMap;
 use std::net::IpAddr;
 
@@ -373,7 +373,7 @@ impl DNSHandler {
         if has_records == true {
             // Randomize records order, as most DNS servers do to balance eg. IP resource usage
             if records.len() > 1 {
-                records.shuffle(&mut thread_rng());
+                records.shuffle(&mut rng());
             }
         }
 

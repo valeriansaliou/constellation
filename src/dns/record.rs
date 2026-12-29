@@ -9,7 +9,6 @@ use hickory_proto::rr::{LowerName as HickoryLowerName, RData, RecordType as Hick
 use regex::Regex;
 use serde::de::{Error as DeserializeError, Unexpected, Visitor};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
-use std::cmp;
 use std::collections::HashSet;
 use std::ops::Deref;
 use std::{fmt, str};
@@ -140,20 +139,12 @@ impl RecordValue {
                 // Notice: unfortunately, RDataParser does not work well with large TXT \
                 //   records, such as DKIM keys. We have to implement a custom parser \
                 //   here.
-                let mut txt_splits = Vec::new();
-                let mut last_value = self.to_str();
+                let txt_value = self.to_str().as_bytes();
 
-                while !last_value.is_empty() {
-                    let (chunk_value, rest_value) =
-                        last_value.split_at(cmp::min(DATA_TXT_CHUNK_MAXIMUM, last_value.len()));
-
-                    txt_splits.push(chunk_value.to_string());
-
-                    last_value = rest_value;
-                }
-
-                if !txt_splits.is_empty() {
-                    Ok(RData::TXT(HickoryRData::txt::TXT::new(txt_splits)))
+                if !txt_value.is_empty() {
+                    HickoryRData::txt::TXT::try_new(txt_value.chunks(DATA_TXT_CHUNK_MAXIMUM))
+                        .map(RData::TXT)
+                        .or(Err(()))
                 } else {
                     Err(())
                 }

@@ -120,12 +120,9 @@ impl DNSFlattenBuilder {
         //   Tokio handle to spawn its background query tasks.
         runtime
             .block_on(async {
-                TokioResolver::builder_with_config(
-                    resolver_config,
-                    TokioRuntimeProvider::default(),
-                )
-                .with_options(resolver_options)
-                .build()
+                TokioResolver::builder_with_config(resolver_config, TokioRuntimeProvider::default())
+                    .with_options(resolver_options)
+                    .build()
             })
             .expect("cannot acquire dns flatten resolver")
     }
